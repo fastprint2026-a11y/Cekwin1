@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<title>Golden Fib Winrate Scanner</title>
+
+<script src="https://unpkg.com/lightweight-charts/dist/lightweight-charts.standalone.production.js"></script>
+
+<style>
+  body { font-family: Arial; background:#f4f4f4; padding:20px; }
+  input, select, button { padding:6px; margin:5px; }
+  #chart { width:100%; height:420px; margin-top:20px; background:#fff; }
+  pre { background:#000; color:#0f0; padding:10px; min-height:120px; }
+  #progressBox { margin-top:10px; }
+</style>
+</head>
+
+<body>
+
+<h2>Golden Fib + HTF Trend + LTF Entry (Backtest)</h2>
+
+<input id="symbol" placeholder="BTC / ETH / SOL" />
+
+<select id="htf">
+  <option value="4h">HTF 4H</option>
+  <option value="1d">HTF 1D</option>
+</select>
+
+<select id="ltf">
+  <option value="5m">LTF 5M</option>
+  <option value="15m">LTF 15M</option>
+</select>
+
+<button onclick="startBacktest()">RUN SCAN</button>
+
+<div id="progressBox">
+  <strong>Status:</strong>
+  <span id="status">Idle</span><br>
+  <strong>Progress:</strong>
+  <span id="progress">0%</span>
+</div>
+
+<pre id="output">Menunggu perintah...</pre>
+
+<div id="chart"></div>
+
+<script>
+const BASE_URL = "https://api.binance.com/api/v3/klines";
+let chart, candleSeries;
+
+function updateStatus(text, percent) {
+  document.getElementById("status").textContent = text;
+  document.getElementById("progress").textContent = percent + "%";
+}
+
+async function getOHLC(symbol, interval, limit = 500) {
+  const res = await fetch(`${BASE_URL}?symbol=${symbol}&interval=${interval}&limit=${limit}`);
+  const data = await res.json();
+  return data.map(c => ({
+    time: c[0] / 1000,
+    open: +c[1],
+    high: +c[2],
+    low: +c[3],
+    close: +c[4]
+  }));
+}
+
+function EMA(data, period) {
+  const k = 2 / (period + 1);
+  let ema = [];
+  ema[0] = data[0].close;
+  for (let i = 1; i < data.length; i++) {
+    ema[i] = data[i].close * k + ema[i - 1] * (1 - k);
+  }
+  return ema;
+}
+
+function detectTrendHTF(data) {
+  const ema50 = EMA(data, 50);
+  const ema200 = EMA(data, 200);
+  const last = data.length - 1;
+  if (ema50[last] > ema200[last] && data[last].close > ema50[last]) return "BULLISH";
+  if (ema50[last] < ema200[last] && data[last].close < ema50[last]) return "BEARISH";
+  return "NO_TRADE";
+}
+
+function getGoldenFib(data) {
+  let high = Math.max(...data.map(d => d.high));
+  let low = Math.min(...data.map(d => d.low));
+  let range = high - low;
+  return {
+    upper: high - range * 0.618,
+    lower: high - range * 0.65
+  };
+}
+
+function liquiditySweep(d, i, trend) {
+  if (i < 1) return false;
+  return trend === "BULLISH"
+    ? d[i].low < d[i - 1].low && d[i].close > d[i - 1].low
+    : d[i].high > d[i - 1].high && d[i].close < d[i - 1].high;
+}
+
+function engulfing(d, i, trend) {
+  if (i < 1) return false;
+  const p = d[i - 1], c = d[i];
+  return trend === "BULLISH"
+    ? c.close > c.open && p.close < p.open && c.close > p.open
+    : c.close < c.open && p.close > p.open && c.close < p.open;
+}
+
+function drawChart(data, markers) {
+  document.getElementById("chart").innerHTML = "";
+  chart = LightweightCharts.createChart(document.getElementById("chart"), {
+    layout:{background:{color:"#fff"},textColor:"#000"},
+    timeScale:{timeVisible:true}
+  });
+  candleSeries = chart.addCandlestickSeries();
+  candleSeries.setData(data);
+  candleSeries.setMarkers(markers);
+}
+
+async function startBacktest() {
+  let symbolInput = document.getElementById("symbol").value.toUpperCase().trim();
+  if (!symbolInput) {
+    alert("Masukkan nama coin, contoh: BTC");
+    return;
+  }
+
+  if (!symbolInput.endsWith("USDT")) symbolInput += "USDT";
+
+  const HTF = document.getElementById("htf").value;
+  const LTF = document.getElementById("ltf").value;
+  const out = document.getElementById("output");
+
+  out.textContent = "";
+  updateStatus("Mengambil data HTF...", 10);
+
+  let htf;
+  try {
+    htf = await getOHLC(symbolInput, HTF);
+  } catch {
+    updateStatus("Gagal mengambil data (coin tidak valid)", 0);
+    return;
+  }
+
+  updateStatus("Menganalisa trend HTF...", 30);
+  const trend = detectTrendHTF(htf);
+
+  if (trend === "NO_TRADE") {
+    out.textContent = "Market sideways, tidak ada setup valid.";
+    updateStatus("Selesai", 100);
+    return;
+  }
+
+  updateStatus("Menghitung Fibonacci HTF...", 45);
+  const fib = getGoldenFib(htf);
+
+  updateStatus("Mengambil data LTF...", 60);
+  const ltf = await getOHLC(symbolInput, LTF);
+
+  updateStatus("Scanning entry LTF...", 75);
+
+  let win = 0, loss = 0;
+  let markers = [];
+
+  for (let i = 5; i < ltf.length; i++) {
+    if (ltf[i].close >= fib.lower && ltf[i].close <= fib.upper) {
+      if (liquiditySweep(ltf, i, trend) && engulfing(ltf, i, trend)) {
+
+        const entry = ltf[i].close;
+        const sl = trend === "BULLISH" ? ltf[i].low : ltf[i].high;
+        const tp = trend === "BULLISH"
+          ? entry + (entry - sl) * 2
+          : entry - (sl - entry) * 2;
+
+        let result = "LOSS";
+        for (let j = i + 1; j < ltf.length; j++) {
+          if (trend === "BULLISH") {
+            if (ltf[j].low <= sl) break;
+            if (ltf[j].high >= tp) { result = "WIN"; break; }
+          } else {
+            if (ltf[j].high >= sl) break;
+            if (ltf[j].low <= tp) { result = "WIN"; break; }
+          }
+        }
+
+        result === "WIN" ? win++ : loss++;
+
+        markers.push({
+          time: ltf[i].time,
+          position: trend === "BULLISH" ? "belowBar" : "aboveBar",
+          color: result === "WIN" ? "green" : "red",
+          shape: "circle",
+          text: result
+        });
+      }
+    }
+  }
+
+  drawChart(ltf, markers);
+
+  updateStatus("Selesai", 100);
+
+  const total = win + loss;
+  out.textContent =
+`SYMBOL: ${symbolInput}
+HTF: ${HTF}
+LTF: ${LTF}
+TREND: ${trend}
+
+TOTAL TRADE: ${total}
+WIN: ${win}
+LOSS: ${loss}
+WINRATE: ${((win / total) * 100 || 0).toFixed(2)}%`;
+}
+</script>
+
+</body>
+</html>
